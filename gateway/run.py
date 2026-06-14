@@ -66,6 +66,7 @@ _AGENT_CACHE_IDLE_TTL_SECS = 3600.0  # evict agents idle for >1h
 _PLATFORM_CONNECT_TIMEOUT_SECS_DEFAULT = 30.0
 _ADAPTER_DISCONNECT_TIMEOUT_SECS_DEFAULT = 5.0
 _TELEGRAM_COMMAND_MENTION_RE = re.compile(r"(?<![\w:/])/([A-Za-z0-9][A-Za-z0-9_-]*)")
+_URL_IN_TEXT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 _TELEGRAM_NOISY_STATUS_RE = re.compile(
     r"("  # transient/auxiliary status that should stay in logs, not Telegram chat
@@ -2916,7 +2917,47 @@ class GatewayRunner:
         adapter = self.adapters.get(event.source.platform)
         if not adapter:
             return
+        if self._should_fifo_busy_followup(event):
+            for queued_event in self._split_url_followup_events(event):
+                self._enqueue_fifo(session_key, queued_event, adapter)
+            return
         merge_pending_message_event(adapter._pending_messages, session_key, event)
+
+    @staticmethod
+    def _should_fifo_busy_followup(event: MessageEvent) -> bool:
+        """Preserve forwarded URL bursts as separate queued turns.
+
+        Normal busy follow-ups use one mergeable pending slot so quick
+        corrections do not create many full agent turns. Link forwarding has
+        different semantics: each Discord/X/Threads/Facebook message is usually
+        a separate clipping job. If multiple forwarded links arrive while the
+        agent is busy, replacing/merging them can make Hermes skip items.
+        """
+        if getattr(event, "message_type", None) != MessageType.TEXT:
+            return False
+        return bool(_URL_IN_TEXT_RE.search(getattr(event, "text", "") or ""))
+
+    @staticmethod
+    def _split_url_followup_events(event: MessageEvent) -> List[MessageEvent]:
+        """Return one queued event per URL for clipping intake bursts."""
+        text = getattr(event, "text", "") or ""
+        urls = []
+        seen = set()
+        for match in _URL_IN_TEXT_RE.finditer(text):
+            url = match.group(0).rstrip(".,;，。)")
+            if url and url not in seen:
+                seen.add(url)
+                urls.append(url)
+        if len(urls) <= 1:
+            return [event]
+        return [
+            dataclasses.replace(
+                event,
+                text=url,
+                message_id=f"{event.message_id}:url{idx}" if event.message_id else None,
+            )
+            for idx, url in enumerate(urls, start=1)
+        ]
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
         # --- Authorization gate (#17775) ---
@@ -2999,7 +3040,7 @@ class GatewayRunner:
         # successful steer — the text already landed inside the run and
         # must NOT also be replayed as a next-turn user message.
         if not steered:
-            merge_pending_message_event(adapter._pending_messages, session_key, event)
+            self._queue_or_replace_pending_event(session_key, event)
 
         is_queue_mode = effective_mode == "queue"
         is_steer_mode = effective_mode == "steer"

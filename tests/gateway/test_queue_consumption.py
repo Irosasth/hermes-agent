@@ -361,3 +361,149 @@ class TestQueueConsumptionAfterCompletion:
             e.text for e in runner._queued_events[session_key]
         ]
         assert collected == texts
+
+    def test_busy_url_followups_use_fifo_queue(self):
+        """Forwarded URL bursts should behave like /queue, not replace items.
+
+        Discord/mobile share flows often send several independent URL messages
+        while Hermes is busy. Each URL message is a separate clipping job and
+        must survive until its own turn.
+        """
+        from gateway.run import GatewayRunner
+
+        runner = GatewayRunner.__new__(GatewayRunner)
+        runner._queued_events = {}
+        adapter = _StubAdapter()
+        runner.adapters = {Platform.TELEGRAM: adapter}
+        session_key = "telegram:user:url-burst"
+
+        events = [
+            MessageEvent(
+                text=text,
+                message_type=MessageType.TEXT,
+                source=MagicMock(chat_id="123", platform=Platform.TELEGRAM),
+                message_id=f"url-{idx}",
+            )
+            for idx, text in enumerate(
+                (
+                    "https://x.com/i/status/2065531158356717721",
+                    "https://www.threads.com/@example/post/abc",
+                    "https://www.facebook.com/share/1abc/",
+                ),
+                start=1,
+            )
+        ]
+
+        for event in events:
+            runner._queue_or_replace_pending_event(session_key, event)
+
+        assert adapter._pending_messages[session_key].text == events[0].text
+        assert [event.text for event in runner._queued_events[session_key]] == [
+            events[1].text,
+            events[2].text,
+        ]
+        assert runner._queue_depth(session_key, adapter=adapter) == 3
+
+    def test_busy_plain_text_followups_keep_single_slot_behavior(self):
+        """Plain text corrections still use the existing merge/replace path."""
+        from gateway.run import GatewayRunner
+
+        runner = GatewayRunner.__new__(GatewayRunner)
+        runner._queued_events = {}
+        adapter = _StubAdapter()
+        runner.adapters = {Platform.TELEGRAM: adapter}
+        session_key = "telegram:user:plain-text"
+
+        first = MessageEvent(
+            text="small correction",
+            message_type=MessageType.TEXT,
+            source=MagicMock(chat_id="123", platform=Platform.TELEGRAM),
+            message_id="plain-1",
+        )
+        second = MessageEvent(
+            text="actually this correction",
+            message_type=MessageType.TEXT,
+            source=MagicMock(chat_id="123", platform=Platform.TELEGRAM),
+            message_id="plain-2",
+        )
+
+        runner._queue_or_replace_pending_event(session_key, first)
+        runner._queue_or_replace_pending_event(session_key, second)
+
+        assert adapter._pending_messages[session_key] is second
+        assert runner._queued_events == {}
+
+    def test_busy_single_message_with_multiple_urls_splits_into_fifo_items(self):
+        """A forwarded Discord message can contain multiple links.
+
+        Clipping intake should process one URL per queued turn, not one
+        Discord message per queued turn.
+        """
+        from gateway.run import GatewayRunner
+
+        runner = GatewayRunner.__new__(GatewayRunner)
+        runner._queued_events = {}
+        adapter = _StubAdapter()
+        runner.adapters = {Platform.TELEGRAM: adapter}
+        session_key = "telegram:user:multi-url-message"
+
+        event = MessageEvent(
+            text=(
+                "https://www.facebook.com/share/1DbwUmT2JD/\n"
+                "https://www.facebook.com/share/p/19SA5NmGem/\n"
+                "Log in or sign up to view\n"
+                "https://www.threads.com/@example/post/DZhEl_fEasc?xmt=abc"
+            ),
+            message_type=MessageType.TEXT,
+            source=MagicMock(chat_id="123", platform=Platform.TELEGRAM),
+            message_id="multi-1",
+        )
+
+        runner._queue_or_replace_pending_event(session_key, event)
+
+        assert adapter._pending_messages[session_key].text == "https://www.facebook.com/share/1DbwUmT2JD/"
+        assert [event.text for event in runner._queued_events[session_key]] == [
+            "https://www.facebook.com/share/p/19SA5NmGem/",
+            "https://www.threads.com/@example/post/DZhEl_fEasc?xmt=abc",
+        ]
+        assert [event.message_id for event in [adapter._pending_messages[session_key], *runner._queued_events[session_key]]] == [
+            "multi-1:url1",
+            "multi-1:url2",
+            "multi-1:url3",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_active_busy_queue_mode_uses_url_fifo_splitter(self, monkeypatch):
+        """The real busy-message path must not bypass URL FIFO splitting."""
+        from gateway.run import GatewayRunner
+
+        runner = GatewayRunner.__new__(GatewayRunner)
+        runner._queued_events = {}
+        runner._running_agents = {}
+        runner._running_agents_ts = {}
+        runner._busy_ack_ts = {}
+        runner._busy_input_mode = "queue"
+        runner._draining = False
+        runner._is_user_authorized = lambda source: True
+        adapter = _StubAdapter()
+        runner.adapters = {Platform.TELEGRAM: adapter}
+        session_key = "telegram:user:active-busy"
+        monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "false")
+
+        event = MessageEvent(
+            text=(
+                "https://www.threads.com/@tripleh.ai/post/DZjEue7k_8K?xmt=a\n"
+                "https://www.threads.com/@kirathi2042/post/DZc0KTikakn?xmt=b"
+            ),
+            message_type=MessageType.TEXT,
+            source=MagicMock(chat_id="123", platform=Platform.TELEGRAM),
+            message_id="busy-multi-1",
+        )
+
+        handled = await runner._handle_active_session_busy_message(event, session_key)
+
+        assert handled is True
+        assert adapter._pending_messages[session_key].text == "https://www.threads.com/@tripleh.ai/post/DZjEue7k_8K?xmt=a"
+        assert [queued.text for queued in runner._queued_events[session_key]] == [
+            "https://www.threads.com/@kirathi2042/post/DZc0KTikakn?xmt=b",
+        ]
