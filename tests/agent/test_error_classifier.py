@@ -5,6 +5,9 @@ from agent.error_classifier import (
     ClassifiedError,
     FailoverReason,
     classify_api_error,
+    llama_swap_breaker_clear,
+    llama_swap_breaker_record_failure,
+    llama_swap_breaker_remaining,
     _extract_status_code,
     _extract_error_body,
     _extract_error_code,
@@ -53,7 +56,7 @@ class TestFailoverReason:
     def test_enum_members_exist(self):
         expected = {
             "auth", "auth_permanent", "billing", "rate_limit",
-            "overloaded", "server_error", "timeout",
+            "overloaded", "server_error", "llama_swap_health_timeout", "timeout",
             "context_overflow", "payload_too_large", "image_too_large",
             "model_not_found", "format_error",
             "multimodal_tool_content_unsupported",
@@ -277,6 +280,37 @@ class TestClassifyApiError:
         result = classify_api_error(e)
         assert result.reason == FailoverReason.server_error
         assert result.retryable is True
+
+    def test_llama_swap_health_timeout_is_not_retried_immediately(self):
+        e = MockAPIError(
+            "HTTP 500 from local gateway",
+            status_code=500,
+            body={
+                "error": "unspecific error: health check timed out after 15m0s",
+                "src": "llama-swap",
+            },
+        )
+        result = classify_api_error(
+            e,
+            provider="openai-compatible",
+            model="local-qwen36-27b-mtp-q4-rocm",
+        )
+        assert result.reason == FailoverReason.llama_swap_health_timeout
+        assert result.retryable is False
+        assert result.should_fallback is False
+
+    def test_llama_swap_breaker_cools_down_by_endpoint_and_model(self, monkeypatch):
+        base_url = "http://127.0.0.1:8082/v1"
+        model = "local-qwen36-27b-mtp-q4-rocm"
+        monkeypatch.setenv("HERMES_GPU_BROKER_COOLDOWN", "30")
+        llama_swap_breaker_clear(base_url, model)
+        assert llama_swap_breaker_remaining(base_url, model) is None
+        llama_swap_breaker_record_failure(base_url, model)
+        remaining = llama_swap_breaker_remaining(base_url, model)
+        assert remaining is not None
+        assert 0 < remaining <= 30
+        llama_swap_breaker_clear(base_url, model)
+        assert llama_swap_breaker_remaining(base_url, model) is None
 
     def test_502_server_error(self):
         e = MockAPIError("Bad Gateway", status_code=502)

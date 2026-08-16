@@ -13,8 +13,12 @@ from __future__ import annotations
 
 import enum
 import logging
+import os
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +39,7 @@ class FailoverReason(enum.Enum):
     # Server-side
     overloaded = "overloaded"            # 503/529 — provider overloaded, backoff
     server_error = "server_error"        # 500/502 — internal server error, retry
+    llama_swap_health_timeout = "llama_swap_health_timeout"  # local broker backend never became ready
 
     # Transport
     timeout = "timeout"                  # Connection/read timeout — rebuild client + retry
@@ -86,6 +91,71 @@ class ClassifiedError:
     def is_auth(self) -> bool:
         return self.reason in {FailoverReason.auth, FailoverReason.auth_permanent}
 
+
+
+# The local broker's health timeout is a model/backend lifecycle failure, not
+# a generic transient 500. Keep a short process-local breaker so concurrent
+# Hermes sessions do not all submit another 15-minute cold load after the
+# first failure. The first request after expiry is the half-open probe; a
+# successful completion clears the entry.
+_LLAMA_SWAP_BREAKER_LOCK = threading.Lock()
+_LLAMA_SWAP_BREAKER_UNTIL: dict[tuple[str, int, str], float] = {}
+
+
+def _llama_swap_breaker_key(base_url: str, model: str) -> tuple[str, int, str] | None:
+    raw_url = base_url if "://" in base_url else f"http://{base_url}"
+    try:
+        parsed = urlsplit(raw_url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return None
+    if host not in {"127.0.0.1", "localhost"} or port != 8082 or not model:
+        return None
+    return host, port, model.strip().lower()
+
+
+def llama_swap_breaker_remaining(base_url: str, model: str) -> float | None:
+    key = _llama_swap_breaker_key(str(base_url or ""), str(model or ""))
+    if key is None:
+        return None
+    now = time.monotonic()
+    with _LLAMA_SWAP_BREAKER_LOCK:
+        until = _LLAMA_SWAP_BREAKER_UNTIL.get(key)
+        if until is None:
+            return None
+        remaining = until - now
+        if remaining <= 0:
+            _LLAMA_SWAP_BREAKER_UNTIL.pop(key, None)
+            return None
+        return remaining
+
+
+def llama_swap_breaker_record_failure(base_url: str, model: str) -> None:
+    key = _llama_swap_breaker_key(str(base_url or ""), str(model or ""))
+    if key is None:
+        return
+    try:
+        cooldown = float(os.environ.get("HERMES_GPU_BROKER_COOLDOWN", "60"))
+    except ValueError:
+        cooldown = 60.0
+    cooldown = max(1.0, min(cooldown, 3600.0))
+    with _LLAMA_SWAP_BREAKER_LOCK:
+        _LLAMA_SWAP_BREAKER_UNTIL[key] = time.monotonic() + cooldown
+    logger.warning(
+        "llama-swap breaker opened for model=%s endpoint=%s cooldown=%.0fs",
+        model,
+        base_url,
+        cooldown,
+    )
+
+
+def llama_swap_breaker_clear(base_url: str, model: str) -> None:
+    key = _llama_swap_breaker_key(str(base_url or ""), str(model or ""))
+    if key is None:
+        return
+    with _LLAMA_SWAP_BREAKER_LOCK:
+        _LLAMA_SWAP_BREAKER_UNTIL.pop(key, None)
 
 
 # ── Provider-specific patterns ──────────────────────────────────────────
@@ -463,6 +533,23 @@ def classify_api_error(
         }
         defaults.update(overrides)
         return ClassifiedError(**defaults)
+
+    # llama-swap returns this as HTTP 500 after waiting for its child
+    # llama-server to become healthy. It is safe to retry later after broker
+    # recovery, but retrying immediately only starts another 15-minute load.
+    # Match both the human message and the structured top-level src field.
+    body_text = repr(body).lower()
+    broker_error_text = f"{error_msg} {body_text}"
+    if (
+        status_code == 500
+        and "health check timed out" in broker_error_text
+        and "llama-swap" in broker_error_text
+    ):
+        return _result(
+            FailoverReason.llama_swap_health_timeout,
+            retryable=False,
+            should_fallback=False,
+        )
 
     # ── 1. Provider-specific patterns (highest priority) ────────────
 

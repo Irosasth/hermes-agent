@@ -31,7 +31,13 @@ from agent.anthropic_adapter import _is_oauth_token
 from agent.auxiliary_client import set_runtime_main
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.display import KawaiiSpinner
-from agent.error_classifier import FailoverReason, classify_api_error
+from agent.error_classifier import (
+    FailoverReason,
+    classify_api_error,
+    llama_swap_breaker_clear,
+    llama_swap_breaker_record_failure,
+    llama_swap_breaker_remaining,
+)
 from agent.iteration_budget import IterationBudget
 from agent.memory_manager import build_memory_context_block
 from agent.message_sanitization import (
@@ -1001,6 +1007,28 @@ def run_conversation(
         api_kwargs = None  # Guard against UnboundLocalError in except handler
 
         while retry_count < max_retries:
+            if retry_count == 0:
+                _broker_cooldown = llama_swap_breaker_remaining(
+                    getattr(agent, "base_url", ""),
+                    getattr(agent, "model", ""),
+                )
+                if _broker_cooldown is not None:
+                    _broker_msg = (
+                        "Local GPU broker is recovering for this model; "
+                        f"retry in {max(1, int(_broker_cooldown))}s."
+                    )
+                    agent._emit_status(f"⏳ {_broker_msg}")
+                    agent._persist_session(messages, conversation_history)
+                    return {
+                        "final_response": None,
+                        "messages": messages,
+                        "api_calls": api_call_count,
+                        "completed": False,
+                        "failed": True,
+                        "error": _broker_msg,
+                        "gpu_broker_circuit_open": True,
+                    }
+
             # ── Nous Portal rate limit guard ──────────────────────
             # If another session already recorded that Nous is rate-
             # limited, skip the API call entirely.  Each attempt
@@ -1733,6 +1761,10 @@ def run_conversation(
                         clear_nous_rate_limit()
                     except Exception:
                         pass
+                llama_swap_breaker_clear(
+                    getattr(agent, "base_url", ""),
+                    getattr(agent, "model", ""),
+                )
                 agent._touch_activity(f"API call #{api_call_count} completed")
                 break  # Success, exit retry loop
 
@@ -2027,6 +2059,28 @@ def run_conversation(
                     classified.retryable, classified.should_compress,
                     classified.should_rotate_credential, classified.should_fallback,
                 )
+
+                if classified.reason == FailoverReason.llama_swap_health_timeout:
+                    llama_swap_breaker_record_failure(
+                        getattr(agent, "base_url", ""),
+                        getattr(agent, "model", ""),
+                    )
+                    _broker_msg = (
+                        "Local GPU broker model startup failed its health check; "
+                        "automatic retries stopped. Restart gpu-broker.service, "
+                        "run bin/gpu-canary, then retry the request."
+                    )
+                    agent._emit_status(f"❌ {_broker_msg}")
+                    agent._persist_session(messages, conversation_history)
+                    return {
+                        "final_response": None,
+                        "messages": messages,
+                        "api_calls": api_call_count,
+                        "completed": False,
+                        "failed": True,
+                        "error": _broker_msg,
+                        "gpu_broker_health_timeout": True,
+                    }
 
                 recovered_with_pool, has_retried_429 = agent._recover_with_credential_pool(
                     status_code=status_code,
